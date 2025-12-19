@@ -1,0 +1,305 @@
+---
+title: "Final Project"
+author: "Jinghan Zhao"
+date: "2025-12-15"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(pcalg)
+library(huge)
+
+knitr::opts_chunk$set(fig.width = 10, 
+                      fig.height = 8,
+                      out.width = "90%",
+                      message = FALSE,
+                      warning = FALSE)
+```
+
+# Preparation
+
+```{r}
+# Import ROI datasets into a list
+roi_files = list.files(path = "data/", pattern = "CMU_", full.names = TRUE)
+roi_list = lapply(roi_files, read_table) %>% 
+  lapply(as.matrix)
+
+# Subtract subject ID from the file name
+get_sub_id = function(filename) {
+  parts = strsplit(basename(filename), "_")[[1]]
+  parts[3]
+}
+
+sub_ids = sapply(roi_files, get_sub_id)
+names(roi_list) = sub_ids  # rename the list
+
+# Delete the column 161
+for (i in seq_along(roi_list)) {
+  roi_list[[i]] <- roi_list[[i]][, -161]
+}
+
+# Phenotypic data
+pheno = read_csv("phenotypic_CMU.csv")
+```
+
+# PC algorithm
+
+```{r}
+# Store PC results
+pc_results = vector("list", length(roi_list))
+names(pc_results) = names(roi_list)
+
+# Correlation matrix
+cor_list = lapply(roi_list, cor)
+n_list = sapply(roi_list, nrow)
+
+# Run the PC algorithm
+for (i in seq_along(roi_list)) {
+  pc_results[[i]] = pc(
+    suffStat = list(C = cor_list[[i]], n = n_list[i]),
+    indepTest = gaussCItest,
+    alpha = 0.01,
+    m.max = 2,
+    labels = colnames(roi_list[[i]]),
+    skel.method = "stable.fast",
+    verbose = FALSE
+  )
+}
+
+# Store the adjacency matrix
+pc_adj = vector("list", length(pc_results))
+names(pc_adj) = names(pc_results)
+
+for (i in seq_along(pc_results)) {
+  pc_adj[[i]] = as(pc_results[[i]]@graph, "matrix") != 0
+}
+```
+
+## Hamming distance
+
+```{r}
+# Function for calculating distance
+hamming_dist = function(A, B) {
+  A = A != 0
+  B = B != 0
+  
+  idx = upper.tri(A, diag = FALSE)
+  
+  sum(A[idx] != B[idx])
+}
+
+# Hamming distance matrix
+n_subj = length(pc_adj)
+hamming_mat = matrix(0, n_subj, n_subj)
+
+for (i in 1:n_subj) {
+  for (j in i:n_subj) {
+    d = hamming_dist(pc_adj[[i]], pc_adj[[j]])
+    hamming_mat[i, j] = d
+    hamming_mat[j, i] = d
+  }
+}
+
+rownames(hamming_mat) = names(pc_adj)
+colnames(hamming_mat) = names(pc_adj)
+```
+
+## Group comparison
+
+```{r}
+group = pheno$DX_GROUP  
+names(group) = pheno$SUB_ID
+
+within_ASD = NULL
+within_NT = NULL
+between = NULL
+
+n = length(group)
+
+# Extract within group and between group distances
+for (i in 1:(n - 1)) {
+  for (j in (i + 1):n) {
+    d = hamming_mat[i, j]
+    
+    if (group[i] == group[j]) {
+      if (group[i] == 1) {within_ASD = c(within_ASD, d)} 
+      else {within_NT = c(within_NT, d)}} 
+    else {between = c(between, d)}
+  }
+}
+```
+
+### Descriptive table
+
+```{r}
+data.frame(
+  Group = c("Within ASD", "Within NT", "Between ASD–NT"),
+  Mean  = c(mean(within_ASD), mean(within_NT), mean(between)),
+  SD    = c(sd(within_ASD), sd(within_NT), sd(between)),
+  N     = c(length(within_ASD), length(within_NT), length(between))
+) %>% 
+  knitr::kable(digits = 1, caption = "")
+```
+
+
+### Boxplot
+
+```{r}
+boxplot(
+  within_ASD, within_NT, between,
+  names = c("Within ASD", "Within NT", "Between"),
+  ylab = "Hamming distance",
+  main = "Network differences (PC algorithm)"
+)
+```
+
+### Wilcoxon test
+
+```{r}
+# Between vs within
+within_all = c(within_ASD, within_NT)
+wilcox.test(between, within_all)
+
+# ASD vs NT
+wilcox.test(within_ASD, within_NT)
+```
+
+# Glasso
+
+```{r}
+# Store glasso results
+glasso_results = vector("list", length(roi_list))
+
+# Run glasso
+for (i in seq_along(roi_list)) {
+  glasso_results[[i]] = huge(
+    x = roi_list[[i]],
+    method = "glasso",
+    verbose = FALSE
+  )
+}
+
+names(glasso_results) = names(roi_list)
+
+# Parameter selection: stability
+glasso_select = vector("list", length(glasso_results))
+
+for (i in seq_along(glasso_results)) {
+  glasso_select[[i]] = huge.select(
+    glasso_results[[i]],
+    criterion = "stars"
+  )
+}
+
+# Store the adjacency matrix
+glasso_adj = lapply(glasso_select, 
+                    function(sel) {
+                      A = sel$refit != 0
+                      diag(A) = FALSE
+                      A})
+
+```
+
+Stability approach to regularization selection (stars) is a natural way to select optimal regularization parameter for all three estimation methods. It selects the optimal graph by variability of subsamplings and tends to overselect edges in Gaussian graphical models. Besides selecting the regularization parameters, stars can also provide an additional estimated graph by merging the corresponding subsampled graphs using the frequency counts.
+
+
+## Hamming distance
+
+```{r}
+n = length(glasso_adj)
+p = ncol(glasso_adj[[1]])
+
+hamming_glasso = matrix(0, n, n)
+
+for (i in 1:n) {
+  for (j in i:n) {
+    d = hamming_dist(glasso_adj[[i]], glasso_adj[[j]])
+    hamming_glasso[i, j] = d
+    hamming_glasso[j, i] = d
+  }
+}
+```
+
+## Group comparison
+
+```{r}
+within_ASD_g = NULL
+within_NT_g = NULL
+between_g = NULL
+
+# Extract within group and between group distances
+for (i in 1:(n - 1)) {
+  for (j in (i + 1):n) {
+    d = hamming_glasso[i, j]
+    
+    if (group[i] == group[j]) {
+      if (group[i] == 1) {within_ASD_g = c(within_ASD_g, d)} 
+      else {within_NT_g = c(within_NT_g, d)}} 
+    else {between_g = c(between_g, d)}
+  }
+}
+```
+
+### Descriptive table
+
+```{r}
+data.frame(
+  Group = c("Within ASD", "Within NT", "Between ASD–NT"),
+  Mean  = c(mean(within_ASD_g), mean(within_NT_g), mean(between_g)),
+  SD    = c(sd(within_ASD_g), sd(within_NT_g), sd(between_g)),
+  N     = c(length(within_ASD_g), length(within_NT_g), length(between_g))
+) %>% 
+  knitr::kable(digits = 1)
+```
+
+
+### Boxplot
+
+```{r}
+boxplot(
+  within_ASD_g, within_NT_g, between_g,
+  names = c("Within ASD", "Within NT", "Between"),
+  ylab = "Hamming distance",
+  main = "Network differences across subjects (glasso)"
+)
+```
+
+### Wilcoxon test
+
+```{r}
+# Between vs within
+within_all_g = c(within_ASD_g, within_NT_g)
+wilcox.test(between_g, within_all_g)
+
+# ASD vs NT
+wilcox.test(within_ASD_g, within_NT_g)
+```
+
+# Boxplot combined
+
+```{r}
+par(mfrow = c(1, 2), mar = c(5, 4, 4, 1))
+
+# PC boxplot
+boxplot(
+  within_ASD, within_NT, between,
+  names = c("Within ASD", "Within NT", "Between"),
+  ylab = "Hamming distance",
+  main = "PC (α = 0.01)"
+)
+
+# GLASSO boxplot
+boxplot(
+  within_ASD_g, within_NT_g, between_g,
+  names = c("Within ASD", "Within NT", "Between"),
+  ylab = "Hamming distance",
+  main = "GLASSO"
+)
+
+# reset graphics settings
+par(mfrow = c(1, 1))
+```
+
